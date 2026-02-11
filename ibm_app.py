@@ -25,23 +25,6 @@ from datetime import datetime
 # --- Typing (clarity) ---
 from typing import List, Dict, Optional
 
-def run_ibm_app():
-
-    # ---- HARD STATE GUARD (MANDATORY) ----
-    defaults = {
-        "run_target": "Local Simulator",
-        "last_executed_target": None,
-        "execution_lock": False,
-        "current_qc": None,
-        "manual_qc": None,
-        "manual_ops": [],
-        "n_qubits": 1,
-        "initialized": False,
-    }
-
-    for k, v in defaults.items():
-        if k not in st.session_state:
-            st.session_state[k] = v
 
 
 # -------------------------
@@ -51,8 +34,15 @@ HISTORY_FILE = "history.pkl"
 MAX_HISTORY = 20
 
 
+def _ensure_history_state():
+    """Guarantee history exists in session_state."""
+    if "saved_circuits" not in st.session_state:
+        st.session_state.saved_circuits = []
+
+
 def save_history_to_disk():
     """Persist saved circuits (QASM-based) to disk."""
+    _ensure_history_state()
     try:
         with open(HISTORY_FILE, "wb") as f:
             pickle.dump(st.session_state.saved_circuits, f)
@@ -62,8 +52,9 @@ def save_history_to_disk():
 
 def load_history_from_disk():
     """Load saved circuits from disk."""
+    _ensure_history_state()
+
     if not os.path.exists(HISTORY_FILE):
-        st.session_state.saved_circuits = []
         return
 
     try:
@@ -84,6 +75,8 @@ def add_circuit_to_history(name: str):
     Save the current circuit into history (QASM-based).
     Acts like calculator memory (max 20 entries).
     """
+    _ensure_history_state()
+
     qasm = st.session_state.editable_qasm
 
     entry = {
@@ -106,6 +99,8 @@ def load_circuit_from_history(index: int):
     Load a circuit from history into the main app.
     Fully syncs QASM editor, circuit, qubit count, and output.
     """
+    _ensure_history_state()
+
     try:
         entry = st.session_state.saved_circuits[index]
         qasm = entry["qasm"]
@@ -129,6 +124,7 @@ def load_circuit_from_history(index: int):
 
     except Exception as e:
         st.error(f"❌ Failed to load circuit: {e}")
+
 
 # =================================================
 # Helper Functions (FINAL – SINGLE SOURCE OF TRUTH)
@@ -192,12 +188,9 @@ def plot_bloch_vector(bvec, title="Bloch Sphere"):
     fig.tight_layout()
     return fig
 
+
 def detach_from_uploaded_qasm():
-    """
-    Detach circuit from uploaded QASM file.
-    After this, the circuit is fully live and editable.
-    """
-    if st.session_state.qasm_source == "upload":
+    if st.session_state.get("qasm_source") == "upload":
         st.session_state.qasm_source = "manual"
 
 
@@ -221,7 +214,7 @@ def remove_classical_instructions(qc: QuantumCircuit) -> QuantumCircuit:
 
 
 # =================================================
-# Manual Builder (ALL GATES, SINGLE SOURCE)
+# Manual Builder
 # =================================================
 
 def manual_qc():
@@ -251,8 +244,7 @@ def manual_qc():
         elif g == "CZ": qc.cz(c, t)
         elif g == "SWAP": qc.swap(c, t)
 
-        elif g == "CCX": qc.ccx(c, c2, t)   # 🔥 FIXED
-
+        elif g == "CCX": qc.ccx(c, c2, t)
         elif g == "MEASURE": qc.measure(t, t)
 
     st.session_state.current_qc = qc
@@ -263,9 +255,8 @@ def manual_qc():
     st.session_state.last_executed_target = None
 
 
-
 # =================================================
-# Auto-sync (NO LOOPS, SOURCE AWARE)
+# Auto-sync
 # =================================================
 
 def sync_from_circuit():
@@ -282,7 +273,7 @@ def sync_from_circuit():
 
 
 def sync_from_qasm():
-    if st.session_state.qasm_source == "hardware":
+    if st.session_state.get("qasm_source") == "hardware":
         return
 
     qasm = st.session_state.editable_qasm
@@ -291,22 +282,17 @@ def sync_from_qasm():
 
     try:
         qc = QuantumCircuit.from_qasm_str(qasm)
-
-    
         detach_from_uploaded_qasm()
 
         st.session_state.current_qc = qc
         st.session_state.manual_qc = qc
         st.session_state.n_qubits = qc.num_qubits
-
         st.session_state.qasm_source = "editor"
         st.session_state.last_qasm = qasm
-
         st.session_state.last_executed_target = None
-
-
     except Exception:
         pass
+
 
 # =================================================
 # IBM Quantum helpers
@@ -319,13 +305,10 @@ def connect_ibm_quantum(token: str, instance: str):
             token=token,
             instance=instance
         )
-
         st.session_state.ibm_service = service
         st.session_state.ibm_backends = service.backends()
         st.session_state.ibm_connected = True
-
         st.sidebar.success("✅ Connected to IBM Quantum")
-
     except Exception as e:
         st.session_state.ibm_connected = False
         st.sidebar.error(f"❌ IBM connection failed: {e}")
@@ -335,24 +318,19 @@ def run_on_ibm_backend(qc: QuantumCircuit, backend_name: str):
     backend = st.session_state.ibm_service.backend(backend_name)
     qc_exec = qc.copy()
 
-    # Ensure measurements
     if not any(instr.name == "measure" for instr, _, _ in qc_exec.data):
         qc_exec.measure_all()
 
     tqc = transpile(qc_exec, backend)
     sampler = Sampler(mode=backend)
     st.session_state.last_executed_qc = tqc
-
-    # 🔥 SUBMIT JOB (NON-BLOCKING)
-    job = sampler.run([tqc], shots=1024)
-
-    # 🔥 STORE JOB (DO NOT WAIT)
-    st.session_state.ibm_job = job
+    st.session_state.ibm_job = sampler.run([tqc], shots=1024)
     st.session_state.last_run_mode = "hardware"
     st.session_state.last_run_result = None
 
+
 # =================================================
-# AUTO EXECUTION CONTROLLER
+# AUTO EXECUTION CONTROLLER (PURE LOGIC ONLY)
 # =================================================
 
 def auto_execute():
@@ -360,85 +338,35 @@ def auto_execute():
     if qc is None or qc.num_qubits == 0:
         return
 
-    # 🔴 FORCE OUTPUT INVALIDATION
     st.session_state.last_run_mode = None
     st.session_state.last_run_result = None
 
-    # ---------------- LOCAL SIMULATOR ----------------
     if st.session_state.run_target == "Local Simulator":
         st.session_state.last_run_mode = "local"
         return
 
-    # ---------------- IBM REAL HARDWARE ----------------
     if st.session_state.run_target == "IBM Real Hardware":
-
         if not st.session_state.get("ibm_connected"):
             st.warning("IBM Quantum not connected.")
             return
-
         if not st.session_state.get("selected_backend"):
             st.warning("Select an IBM backend.")
             return
-
         run_on_ibm_backend(
             st.session_state.current_qc,
             st.session_state.selected_backend
         )
 
-        # 🔥 ENSURE MODE IS SET AFTER EXECUTION
-        st.session_state.last_run_mode = "hardware"
-
-def login_page():
-    st.set_page_config(page_title="Login", layout="centered")
-    st.markdown("<div style=margin-top:15px;'></div>", unsafe_allow_html=True)
-    st.image("logo.png", width=180)
-    st.markdown("""
-    <div style="
-        text-align:center;
-        padding:40px;
-    ">
-        <h1>Quantum State Visualizer</h1>
-        <p>Please login to continue</p>
-    </div>
-    """, unsafe_allow_html=True)
-
-    with st.form("login_form"):
-        email = st.text_input("Email")
-        password = st.text_input("Password", type="password")
-
-        login = st.form_submit_button("Login")
-        guest = st.form_submit_button("Continue as Guest")
-
-    if login:
-        if email and password:
-            st.session_state.logged_in = True
-            st.session_state.auth_mode = "login"
-            st.session_state.user_email = email
-            st.rerun()
-        else:
-            st.error("Enter email & password")
-
-    if guest:
-        st.session_state.logged_in = True
-        st.session_state.auth_mode = "guest"
-        
-def logout():
-    for k in list(st.session_state.keys()):
-        del st.session_state[k]
-    
-
 
 # -------------------------
 # IBM Backend Core App
 # -------------------------
+
 def run_ibm_app():
 
-    # -------------------------
-    # Initialize session state (LOCKED)
-    # -------------------------
-    if "initialized" not in st.session_state:
+    if not st.session_state.get("ibm_initialized"):
 
-        # ---------- Core circuit ----------
+
         qc = QuantumCircuit(1, 1)
 
         st.session_state.current_qc = qc
@@ -446,35 +374,28 @@ def run_ibm_app():
         st.session_state.manual_ops = []
         st.session_state.n_qubits = 1
 
-        # ---------- QASM ----------
         initial_qasm = dumps2(qc)
         st.session_state.editable_qasm = initial_qasm
         st.session_state.last_qasm = initial_qasm
-        st.session_state.qasm_source = "manual"   # manual | editor | upload | history | hardware
+        st.session_state.qasm_source = "manual"
         st.session_state.qasm_upload_applied = False
-        st.session_state.circuit_origin = "manual"
 
-        # ---------- Execution ----------
         st.session_state.run_target = "Local Simulator"
-        st.session_state.last_run_mode = None     # local | hardware
+        st.session_state.last_run_mode = None
         st.session_state.last_run_result = None
-        st.session_state.execution_lock = False
         st.session_state.last_executed_target = None
 
-        # ---------- Manual UI ----------
         st.session_state.selected_gate = None
 
-        # ---------- IBM ----------
         st.session_state.ibm_connected = False
         st.session_state.ibm_service = None
         st.session_state.ibm_backends = []
         st.session_state.selected_backend = None
 
-        # ---------- History ----------
-        st.session_state.saved_circuits = []
         load_history_from_disk()
+        
+        st.session_state.ibm_initialized = True
 
-        st.session_state.initialized = True
     # -------------------------
     # Sidebar (Execution + History)
     # -------------------------
@@ -512,35 +433,36 @@ def run_ibm_app():
     # =========================================================
     st.sidebar.markdown("### ☁️ IBM Quantum")
 
-    ibm_token = st.sidebar.text_input(
-        "IBM Quantum API Token",
-        type="password",
-        key="ibm_api_token"
-    )
+    # Guest users should not access IBM hardware
+    if st.session_state.get("auth_mode") == "guest":
+        st.sidebar.info("🔓 Guest mode — IBM hardware disabled")
+    else:
+        ibm_token = st.sidebar.text_input(
+            "IBM Quantum API Token",
+            type="password",
+            key="ibm_api_token"
+        )
 
-    instance = st.sidebar.text_input(
-        "IBM Quantum Instance (hub/group/project)",
-        placeholder="ibm-q/open/main",
-        key="ibm_instance"
-    )
+        instance = st.sidebar.text_input(
+            "IBM Quantum Instance (hub/group/project)",
+            placeholder="ibm-q/open/main",
+            key="ibm_instance"
+        )
 
-    if st.sidebar.button("Connect to IBM Quantum"):
-        connect_ibm_quantum(ibm_token, instance)
-        st.session_state.last_executed_target = None
+        if st.sidebar.button("Connect to IBM Quantum"):
+            connect_ibm_quantum(ibm_token, instance)
+            st.session_state.last_executed_target = None
 
-    # IBM backend selector
-    if st.session_state.get("ibm_connected", False):
-
-        if not st.session_state.get("ibm_backends"):
-            st.sidebar.warning("No IBM backends available.")
-        else:
-            backend_names = [b.name for b in st.session_state.ibm_backends]
-
-            st.session_state.selected_backend = st.sidebar.selectbox(
-                "Select IBM backend",
-                backend_names,
-                key="ibm_backend_select"
-            )
+        if st.session_state.get("ibm_connected", False):
+            if not st.session_state.get("ibm_backends"):
+                st.sidebar.warning("No IBM backends available.")
+            else:
+                backend_names = [b.name for b in st.session_state.ibm_backends]
+                st.session_state.selected_backend = st.sidebar.selectbox(
+                    "Select IBM backend",
+                    backend_names,
+                    key="ibm_backend_select"
+                )
 
     # =========================================================
     # 🆕 Reset Circuit
@@ -564,8 +486,8 @@ def run_ibm_app():
         st.session_state.qasm_upload_applied = False
         st.session_state.last_run_mode = None
         st.session_state.last_run_result = None
-
         st.session_state.last_executed_target = None
+
         st.success("✅ New circuit created.")
 
     st.sidebar.button("🆕 Reset Circuit", on_click=reset_app)
@@ -576,7 +498,7 @@ def run_ibm_app():
     st.sidebar.markdown("---")
     st.sidebar.markdown("### 📁 Saved Circuits")
 
-    if not st.session_state.saved_circuits:
+    if not st.session_state.get("saved_circuits"):
         st.sidebar.caption("No saved circuits yet.")
     else:
         for idx, entry in enumerate(st.session_state.saved_circuits):
@@ -644,22 +566,18 @@ def run_ibm_app():
 
         sync_from_circuit()
         st.session_state.last_executed_target = None
-    
 
     st.sidebar.button("🔗 Bell State", use_container_width=True, on_click=load_bell)
     st.sidebar.button("🌐 GHZ State", use_container_width=True, on_click=load_ghz)
     st.sidebar.button("🔍 Grover (2 Qubits)", use_container_width=True, on_click=load_grover_2q)
+
+    # =========================================================
+    # 🚪 Logout
+    # =========================================================
+    st.sidebar.markdown("---")
     if st.sidebar.button("🚪 Logout"):
-        for key in [
-        "is_authenticated",
-        "auth_mode",
-        "google_credentials",
-        "google_oauth_done"]:
-            st.session_state.pop(key, None)
-
-    
-
-    
+        st.session_state.logout_requested = True
+        st.rerun()
 
     # =========================================================
     # 🔁 AUTO EXECUTION (ONLY PLACE THAT RUNS)
@@ -672,35 +590,47 @@ def run_ibm_app():
         auto_execute()
 
 
-    # -------------------------
+
+        # -------------------------
     # Main Title
     # -------------------------
-    st.markdown("""
-    <div style="
-        background: linear-gradient(135deg, #0f2027, #203a43, #2c5364);
-        padding:18px;
-        border-radius:14px;
-        text-align:center;
-        margin-top:6px;
-        margin-bottom:15px;
-        box-shadow: 0 4px 15px rgba(0,0,0,0.4);
-    ">
-        <h1 style="color:#00f7ff; margin:0; font-family:Segoe UI, sans-serif; letter-spacing:1px;">
-            Quantum State visualizer 
-        </h1>
-        <p style="color:#b8e9ff; margin-top:6px; font-size:14px;">
-            Manual Gate Palette · Live QASM · Visualization · IBM Backends
-        </p>
-    </div>
-    """, unsafe_allow_html=True)
-
+    st.markdown(
+        """
+        <div style="
+            background: linear-gradient(135deg, #0f2027, #203a43, #2c5364);
+            padding:20px;
+            border-radius:16px;
+            text-align:center;
+            margin-top:10px;
+            margin-bottom:18px;
+            box-shadow: 0 6px 18px rgba(0,0,0,0.45);
+        ">
+            <h1 style="
+                color:#00f7ff;
+                margin:0;
+                font-family:Segoe UI, sans-serif;
+                letter-spacing:1.2px;
+                font-weight:600;
+            ">
+                Quantum State Visualizer
+            </h1>
+            <p style="
+                color:#b8e9ff;
+                margin-top:8px;
+                font-size:14px;
+            ">
+                Manual Gate Palette · Live QASM · Visualization · IBM Backends
+            </p>
+        </div>
+        """,
+        unsafe_allow_html=True
+    )
 
     # -------------------------
     # Top Container: Manual Builder & QASM
     # -------------------------
-    top_container = st.container()
-    with top_container:
-        left_top, right_top = st.columns(2)
+    with st.container():
+        left_top, right_top = st.columns(2, gap="large")
 
         # =========================================================
         # LEFT: Manual Gate Builder
@@ -718,7 +648,7 @@ def run_ibm_app():
                 max_value=100,
                 value=actual_qubits,
                 step=1,
-                key="qubit_input"
+                key="qubit_input",
             )
 
             if n != actual_qubits and st.session_state.qasm_source == "manual":
@@ -732,7 +662,7 @@ def run_ibm_app():
             # ---------------------------------------------------------
             # 🎨 Gate Palette
             # ---------------------------------------------------------
-            st.markdown("### Gate Palette")
+            st.markdown("### 🎨 Gate Palette")
 
             SINGLE = ["H", "X", "Y", "Z", "S", "T"]
             ROT = ["RX", "RY", "RZ"]
@@ -749,28 +679,26 @@ def run_ibm_app():
                     use_container_width=True,
                     on_click=select_gate,
                     args=(g,),
-                    type="primary" if st.session_state.selected_gate == g else "secondary"
+                    type="primary" if st.session_state.selected_gate == g else "secondary",
                 )
 
-            st.markdown("**Single Qubit**")
-            for c, g in zip(st.columns(6), SINGLE):
-                with c:
-                    gate_btn(g)
+            st.markdown("**Single Qubit Gates**")
+            for col, gate in zip(st.columns(len(SINGLE)), SINGLE):
+                with col:
+                    gate_btn(gate)
 
-            st.markdown("**Rotation**")
-            for c, g in zip(st.columns(3), ROT):
-                with c:
-                    gate_btn(g)
+            st.markdown("**Rotation Gates**")
+            for col, gate in zip(st.columns(len(ROT)), ROT):
+                with col:
+                    gate_btn(gate)
 
-            st.markdown("**Two Qubit**")
-            for c, g in zip(st.columns(4), TWO):
-                with c:
-                    gate_btn(g)
+            st.markdown("**Two Qubit Gates**")
+            for col, gate in zip(st.columns(len(TWO)), TWO):
+                with col:
+                    gate_btn(gate)
 
-            st.markdown("**Three Qubit**")
-            for c, g in zip(st.columns(1), THREE):
-                with c:
-                    gate_btn(g)
+            st.markdown("**Three Qubit Gates**")
+            gate_btn("CCX")
 
             st.markdown("**Measurement**")
             gate_btn("MEASURE")
@@ -789,7 +717,7 @@ def run_ibm_app():
                     min_value=0,
                     max_value=max_q,
                     value=0,
-                    key="tgt_qubit"
+                    key="tgt_qubit",
                 )
 
                 ctrl = None
@@ -802,7 +730,7 @@ def run_ibm_app():
                         min_value=0,
                         max_value=max_q,
                         value=0,
-                        key="ctrl_qubit"
+                        key="ctrl_qubit",
                     )
 
                 if st.session_state.selected_gate == "CCX":
@@ -811,14 +739,14 @@ def run_ibm_app():
                         min_value=0,
                         max_value=max_q,
                         value=0,
-                        key="ctrl1_qubit"
+                        key="ctrl1_qubit",
                     )
                     ctrl2 = st.number_input(
                         "Control qubit 2",
                         min_value=0,
                         max_value=max_q,
                         value=1 if max_q >= 1 else 0,
-                        key="ctrl2_qubit"
+                        key="ctrl2_qubit",
                     )
 
                 if st.session_state.selected_gate in ROT:
@@ -827,7 +755,7 @@ def run_ibm_app():
                         0.0,
                         2 * np.pi,
                         np.pi / 2,
-                        key="theta_slider"
+                        key="theta_slider",
                     )
 
                 if st.button("➕ Apply Gate", use_container_width=True):
@@ -835,14 +763,13 @@ def run_ibm_app():
                         "gate": st.session_state.selected_gate,
                         "target": int(tgt),
                         "control": int(ctrl) if ctrl is not None else None,
-                        "theta": float(theta) if theta is not None else None
+                        "theta": float(theta) if theta is not None else None,
                     }
 
                     if st.session_state.selected_gate == "CCX":
                         op["control2"] = int(ctrl2)
 
                     st.session_state.manual_ops.append(op)
-
                     manual_qc()
 
                     st.session_state.qasm_source = "manual"
@@ -859,7 +786,7 @@ def run_ibm_app():
             circuit_name = st.text_input(
                 "Circuit name",
                 placeholder="e.g. Bell State",
-                key="save_circuit_name"
+                key="save_circuit_name",
             )
 
             if st.button("💾 Save to History", use_container_width=True):
@@ -877,7 +804,7 @@ def run_ibm_app():
             uploaded = st.file_uploader(
                 "Upload QASM file",
                 type=["qasm", "txt"],
-                key="qasm_upload"
+                key="qasm_upload",
             )
 
             if uploaded and not st.session_state.qasm_upload_applied:
@@ -904,8 +831,8 @@ def run_ibm_app():
             st.text_area(
                 "Edit QASM (live sync)",
                 key="editable_qasm",
-                height=320,
-                on_change=sync_from_qasm
+                height=340,
+                on_change=sync_from_qasm,
             )
 
             if st.session_state.qasm_source == "manual":
@@ -919,9 +846,10 @@ def run_ibm_app():
                 data=st.session_state.editable_qasm,
                 file_name="quantum_circuit.qasm",
                 mime="text/plain",
-                use_container_width=True
+                use_container_width=True,
             )
-    # -------------------------
+
+        # -------------------------
     # Output / Visualization
     # -------------------------
     st.markdown("---")
@@ -982,7 +910,7 @@ def run_ibm_app():
                 data=img,
                 file_name="ibm_hardware_circuit.png",
                 mime="image/png",
-                use_container_width=True
+                use_container_width=True,
             )
 
         except Exception as e:
@@ -1015,7 +943,7 @@ def run_ibm_app():
         zip_files = {}
 
         # -----------------------------------------------------
-        # 🔗 Circuit Diagram
+        # 🔗 Quantum Circuit Diagram
         # -----------------------------------------------------
         st.subheader("🔗 Quantum Circuit Diagram")
 
@@ -1035,7 +963,7 @@ def run_ibm_app():
                 data=circuit_png,
                 file_name="quantum_circuit.png",
                 mime="image/png",
-                use_container_width=True
+                use_container_width=True,
             )
 
         except Exception as e:
@@ -1061,7 +989,7 @@ def run_ibm_app():
                 with cols[q % len(cols)]:
                     reduced = partial_trace(
                         state,
-                        [i for i in range(n) if i != q]
+                        [i for i in range(n) if i != q],
                     )
                     rho = to_matrix_2x2(reduced)
 
@@ -1071,7 +999,7 @@ def run_ibm_app():
                     st.markdown(f"**Qubit {q}**")
                     st.code(
                         f"Bloch = {np.round(bvec, 4)}\nPurity = {purity:.4f}",
-                        language=None
+                        language=None,
                     )
 
                     fig = plot_bloch_vector(bvec, title=f"Qubit {q}")
@@ -1089,7 +1017,7 @@ def run_ibm_app():
                         data=img,
                         file_name=f"bloch_qubit_{q}.png",
                         mime="image/png",
-                        key=f"bloch_dl_{q}"
+                        key=f"bloch_dl_{q}",
                     )
 
         except Exception as e:
@@ -1113,30 +1041,18 @@ def run_ibm_app():
             data=zip_buf.getvalue(),
             file_name="quantum_outputs.zip",
             mime="application/zip",
-            use_container_width=True
+            use_container_width=True,
         )
 
+    # =========================================================
+    # 🚫 NO CIRCUIT STATE
+    # =========================================================
     else:
         st.info("Create or load a circuit to see outputs.")
-        
-        # Show user mode
-        if st.session_state.get("auth_mode") == "google":
-            st.sidebar.success(f"Signed in as {st.session_state.get('google_email')}")
+
+        if st.session_state.get("auth_mode") == "guest":
+            st.sidebar.info("🔓 Guest mode (Local simulator only)")
         else:
-            st.sidebar.info("Guest mode (local only)")
-
-
-# ============================
-# 🚦 APP ENTRY POINT
-# ============================
-
-if "logged_in" not in st.session_state:
-    st.session_state.logged_in = False
-
-if not st.session_state.logged_in:
-    login_page()
-else:
-    run_ibm_app()
-
-
-
+            user = st.session_state.get("user_info")
+            if user:
+                st.sidebar.success(f"✅ Signed in as {user['name']}")
